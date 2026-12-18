@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Turns Playwright test files into Mermaid diagrams in one Markdown file.
-// Each test.describe becomes a heading with a diagram of its tests under it,
+// Each test.describe becomes a heading, each test a heading with its own diagram under it,
 // and a contents list at the top links to every heading.
 //
 // Usage:  node playbill.js [folder] [output file]
@@ -20,12 +20,17 @@ const HELPERS = {
   blockOutsideRequests: () => 'Block outside websites',
 };
 
-// Colors
+// Colors. Every color is set here, text included, so diagrams look the same in light and dark mode
+// (a dark theme would otherwise turn group titles and arrows light gray on these light boxes).
 const STYLE = {
   action: 'fill:#EEEDFE,stroke:#534AB7,color:#3C3489',
   check: 'fill:#E1F5EE,stroke:#0F6E56,color:#085041',
-  test: 'fill:#F1F1EF,stroke:#C8C8C8',
-  turn: 'font-size:30px,font-weight:bold,color:#333333,-webkit-text-stroke:1.5px #333333',
+  ends: 'fill:#FFFFFF,stroke:#534AB7,color:#333333',
+  test: 'fill:#F1F1EF,stroke:#C8C8C8,color:#333333',
+  loop: 'fill:#FFF8E6,stroke:#BA7517,stroke-dasharray:5 4,color:#633806',
+  branch: 'fill:#FFFFFF,stroke:#888780,stroke-dasharray:5 4,color:#333333',
+  arrow: 'stroke:#555555,color:#333333',
+  turn: 'fill:#FFFFFF,stroke:#C8C8C8,font-size:30px,font-weight:bold,color:#333333,-webkit-text-stroke:1.5px #333333',
 };
 
 const TEST_FILE = /\.(spec|test)\.[cm]?[jt]sx?$/;
@@ -51,8 +56,8 @@ function parseFile(file) {
 
 // ---------- a small reader for test files ----------
 // Understands the parts of JavaScript / TypeScript that tests use: calls, chains like
-// page.locator('x').click(), await, strings, regular expressions, objects and functions.
-// Anything else (if, for, maths, etc.) is kept as plain code text.
+// page.locator('x').click(), await, strings, regular expressions, objects, functions,
+// and the loops (for, while) and ifs around them. Anything else (maths etc.) is kept as plain code text.
 
 const PUNCS = ['>>>=', '...', '===', '!==', '**=', '<<=', '>>=', '>>>', '&&=', '||=', '??=',
   '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '?.', '++', '--', '+=', '-=', '*=', '/=',
@@ -111,13 +116,19 @@ function tokenize(src) {
       }
       i = j + 1; tok = { t: 'str', value };
     } else if (c === '`') {
-      let j = i + 1, value = '', exprs = false;
+      // parts alternate: text, { code }, text, { code }, ... text
+      let j = i + 1, text = '';
+      const parts = [];
       while (j < n && src[j] !== '`') {
-        if (src[j] === '\\') { value += unescape1(src[j + 1]); j += 2; }
-        else if (src[j] === '$' && src[j + 1] === '{') { exprs = true; j = skipBraces(src, j + 1); }
-        else value += src[j++];
+        if (src[j] === '\\') { text += unescape1(src[j + 1]); j += 2; }
+        else if (src[j] === '$' && src[j + 1] === '{') {
+          const e = skipBraces(src, j + 1);
+          parts.push(text, { code: src.slice(j + 2, e - 1) });
+          text = ''; j = e;
+        } else text += src[j++];
       }
-      i = j + 1; tok = { t: 'tpl', value, exprs };
+      parts.push(text);
+      i = j + 1; tok = { t: 'tpl', parts };
     } else if (c === '/' && (!prev ||
         (prev.t === 'punc' && ![')', ']', '}'].includes(prev.v)) ||
         (prev.t === 'name' && BEFORE_REGEX.includes(prev.v)))) {
@@ -155,6 +166,9 @@ function tokenize(src) {
 const STATEMENT_WORDS = ['if', 'for', 'while', 'do', 'try', 'switch', 'return', 'throw', 'import',
   'export', 'class', 'type', 'interface', 'break', 'continue', 'declare', 'enum', 'function'];
 const NOT_A_NEW_STATEMENT = ['else', 'catch', 'finally', 'in', 'of', 'instanceof', 'as'];
+// A line starting with one of these can begin a new statement; a line starting with any
+// other symbol (? : . && + ...) carries on the line before it.
+const STARTS_A_STATEMENT = ['{', '}', '(', '[', '!', ';', '++', '--', '...', '@'];
 
 function parseProgram(toks) {
   let p = 0;
@@ -184,7 +198,8 @@ function parseProgram(toks) {
 
   function atEnd() {
     const t = tk();
-    if (!t || isP(t, '}') || t.nl) return true;
+    if (!t || isP(t, '}')) return true;
+    if (t.nl) return t.t !== 'punc' || STARTS_A_STATEMENT.includes(t.v);
     if (isP(t, ';')) { p++; return true; }
     return false;
   }
@@ -208,10 +223,48 @@ function parseProgram(toks) {
       const r = raw(save);
       return { type: 'VariableDeclaration', declarations: [{ init: null }], start: r.start, end: r.end };
     }
+    if (first.t === 'name' && (first.v === 'for' || first.v === 'while')) {
+      p++;
+      if (tk() && tk().v === 'await') p++;
+      const header = parens();
+      if (header === null) return raw(save);
+      const body = block();
+      return { type: 'Loop', keyword: first.v, header, body, start: first.start, end: toks[p - 1].end };
+    }
+    if (first.t === 'name' && first.v === 'if') {
+      p++;
+      const test = parens();
+      if (test === null) return raw(save);
+      const consequent = block();
+      let alternate = [];
+      if (tk() && tk().t === 'name' && tk().v === 'else') {
+        p++;
+        alternate = tk() && tk().t === 'name' && tk().v === 'if' ? [statement()] : block();
+      }
+      return { type: 'If', test, consequent, alternate, start: first.start, end: toks[p - 1].end };
+    }
     if (first.t === 'name' && STATEMENT_WORDS.includes(first.v)) return raw(save);
     const e = expression();
     if (e && atEnd()) return { type: 'ExpressionStatement', expression: e, start: e.start, end: e.end };
     return raw(save);
+  }
+
+  // Reads ( ... ) and gives back the code between the brackets.
+  function parens() {
+    if (!isP(tk(), '(')) return null;
+    const open = tk();
+    skipBalanced();
+    return SRC.slice(open.end, toks[p - 1].start).trim();
+  }
+
+  // Reads { ... } or a single statement, the body of a loop or an if.
+  function block() {
+    if (!tk()) return [];
+    if (!isP(tk(), '{')) return [statement()];
+    p++;
+    const body = statements(true);
+    p++;
+    return body;
   }
 
   function raw(save) {
@@ -353,7 +406,7 @@ function parseProgram(toks) {
     if (t.t === 'regex') { p++; return { type: 'RegExpLiteral', pattern: t.pattern, start: t.start, end: t.end }; }
     if (t.t === 'tpl') {
       p++;
-      return { type: 'TemplateLiteral', expressions: t.exprs ? [null] : [], quasis: [{ value: { cooked: t.value } }], start: t.start, end: t.end };
+      return { type: 'TemplateLiteral', parts: t.parts, expressions: t.parts.filter((x) => typeof x !== 'string'), start: t.start, end: t.end };
     }
     if (isP(t, '(')) {
       if (isArrowAhead()) return func();
@@ -408,8 +461,7 @@ function argText(n) {
     case 'StringLiteral': return n.value;
     case 'NumericLiteral': return String(n.value);
     case 'RegExpLiteral': return `/${n.pattern}/`;
-    case 'TemplateLiteral':
-      if (!n.expressions.length) return n.quasis[0].value.cooked;
+    case 'TemplateLiteral': return templateText(n.parts);
   }
   return SRC.slice(n.start, n.end);
 }
@@ -417,9 +469,105 @@ function argText(n) {
 // Strings keep quotes so they read as text; code (like LOGINS.staff.name) is shown as written.
 function valueText(n) {
   if (!n) return '';
-  return n.type === 'StringLiteral' || (n.type === 'TemplateLiteral' && !n.expressions.length)
+  return n.type === 'StringLiteral' || n.type === 'TemplateLiteral'
     ? `'${argText(n)}'`
     : argText(n);
+}
+
+// Text written with backticks: each ${...} becomes a readable placeholder in { }.
+function templateText(parts) {
+  return parts.map((x) => (typeof x === 'string' ? x : placeholder(x.code)))
+    .join('').replace(/\s+/g, ' ').trim();
+}
+
+function placeholder(code) {
+  code = code.trim();
+  let m = code.match(/^([\w$.]+)\.length$/);
+  if (m) return `{number of ${m[1]}}`;
+  // cond ? 'some text' : 'other text'
+  m = code.match(/^([^?]+?)\s*\?\s*(['"`])(.*?)\2\s*:\s*(['"`])(.*?)\4$/);
+  if (m) {
+    const [, cond, , yes, , no] = m;
+    const lead = /^\s/.test(yes || no) ? ' ' : '';
+    if (yes.trim() && !no.trim()) return `${lead}(${yes.trim()}, if ${plainCode(cond)})`;
+    if (!yes.trim() && no.trim()) return `${lead}(${no.trim()}, unless ${plainCode(cond)})`;
+    return `${lead}{${yes.trim()} or ${no.trim()}}`;
+  }
+  return `{${code}}`;
+}
+
+// Makes a condition read more like words: !a && b.length  ->  not a and any b
+function plainCode(code) {
+  return code
+    .replace(/!\s*([\w$.]+)\.length\b/g, 'no $1')
+    .replace(/\b([\w$.]+)\.length\b(?!\s*[<>=!])/g, 'any $1')
+    .replace(/!==?/g, ' is not ')
+    .replace(/===?/g, ' is ')
+    .replace(/<=/g, ' is at most ')
+    .replace(/>=/g, ' is at least ')
+    .replace(/!(?!=)/g, 'not ')
+    .replace(/&&/g, ' and ')
+    .replace(/\|\|/g, ' or ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// The words on a loop's back arrow: "next student", or "again".
+function againText(keyword, header) {
+  const m = keyword === 'for' && header.match(/^(?:const|let|var)\s+([\s\S]+?)\s+(?:of|in)\s+([\s\S]+)$/);
+  if (!m) return 'again';
+  let item = m[1];
+  if (/\.entries\(\)$/.test(m[2]) && /^\[/.test(item)) item = item.replace(/^\[\s*[^,]*,\s*/, '');
+  return `next ${item.replace(/^[[{]\s*|\s*[\]}]$/g, '')}`;
+}
+
+// The opposite of a condition, written as code: a -> !a, a === b -> a !== b, ...
+function negateCode(code) {
+  code = code.trim();
+  let m = code.match(/^!\s*([\w$.]+)$/);
+  if (m) return m[1];
+  if (/^[\w$.]+$/.test(code)) return `!${code}`;
+  if (!/&&|\|\||\?/.test(code)) {
+    const flip = { '===': '!==', '!==': '===', '==': '!=', '!=': '==', '>=': '<', '<=': '>', '>': '<=', '<': '>=' };
+    m = code.match(/^([\s\S]+?)\s*(===|!==|==|!=|>=|<=|>|<)\s*([\s\S]+)$/);
+    if (m) return `${m[1]} ${flip[m[2]]} ${m[3]}`;
+  }
+  return `!(${code})`;
+}
+
+// for (...) / while (...)  ->  "For each student in students", "Repeat 3 times", ...
+function loopText(keyword, header) {
+  if (keyword === 'while') return `Repeat while ${plainCode(header)}`;
+  let m = header.match(/^(?:const|let|var)\s+([\s\S]+?)\s+(of|in)\s+([\s\S]+)$/);
+  if (m) {
+    let [, item, , list] = m;
+    if (/\.entries\(\)$/.test(list) && /^\[/.test(item)) {
+      list = list.replace(/\.entries\(\)$/, '');
+      item = item.replace(/^\[\s*[^,]*,\s*/, '').replace(/\]$/, '');
+    }
+    item = item.replace(/^[[{]\s*|\s*[\]}]$/g, '');
+    list = list.replace(/^\[\s*([\s\S]*?),?\s*\]$/, '$1');
+    return `For each ${item} in ${list}`;
+  }
+  const [init = '', cond = '', step = ''] = header.split(';').map((x) => x.trim());
+  m = init.match(/^(?:let|var|const)?\s*([\w$]+)\s*=\s*([\s\S]+)$/);
+  if (m) {
+    const [, v, from] = m;
+    const up = new RegExp(`^(\\+\\+${v}|${v}\\+\\+|${v}\\s*\\+=\\s*1)$`).test(step);
+    const down = new RegExp(`^(--${v}|${v}--|${v}\\s*-=\\s*1)$`).test(step);
+    const c = cond.match(new RegExp(`^${v}\\s*(<=?|>=?)\\s*([\\s\\S]+)$`));
+    if (c) {
+      const [, op, to] = c;
+      if (up && op === '<' && from === '0') return `Repeat ${to} times`;
+      if (up && op === '<=' && from === '1') return `Repeat ${to} times`;
+      if (down && op === '>' && to === '0') return `Repeat ${from} times`;
+      if (down && op === '>=' && to === '1') return `Repeat ${from} times`;
+      const less = from.match(/^([\s\S]+?)\s*-\s*1$/);
+      if (down && op === '>=' && to === '0' && less) return `Repeat ${less[1]} times`;
+      if (up || down) return `For ${v} from ${from} to ${to}`;
+    }
+  }
+  return `Repeat while ${plainCode(cond || header)}`;
 }
 
 function words(name) {
@@ -428,6 +576,7 @@ function words(name) {
 }
 
 function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+function lower(s) { return s.charAt(0).toLowerCase() + s.slice(1); }
 
 function short(s, max = 80) {
   s = s.replace(/\s+/g, ' ').trim();
@@ -435,7 +584,8 @@ function short(s, max = 80) {
 }
 
 function esc(s) {
-  return s.replace(/"/g, '#quot;').replace(/</g, '#lt;').replace(/>/g, '#gt;');
+  return s.replace(/\s+/g, ' ').replace(/"/g, '#quot;').replace(/</g, '#lt;').replace(/>/g, '#gt;')
+    .replace(/`/g, '#96;');
 }
 
 // Breaks a call like page.locator('x').first().click() into its parts, first part first.
@@ -580,12 +730,21 @@ function actionText(method, target, args) {
   return `${words(method)} ${target === 'the page' ? '' : target}`.trim();
 }
 
+const BOOKKEEPING = ['push', 'unshift', 'add', 'set', 'delete', 'splice', 'sort'];
+
 function stepFor(expr) {
   if (expr.type === 'AwaitExpression') expr = expr.argument;
   if (expr.type !== 'CallExpression') return { kind: 'act', text: short(SRC.slice(expr.start, expr.end)) };
 
   const links = chainOf(expr);
   const root = links[0];
+  const last = links[links.length - 1];
+
+  // ids.push(await logLoad(...)) shows the awaited call; plain list and map updates show nothing
+  if (links.length > 1 && root.name !== 'page' && BOOKKEEPING.includes(last.name)) {
+    const awaited = (last.args || []).find((a) => a.type === 'AwaitExpression');
+    return awaited ? stepFor(awaited) : null;
+  }
 
   // expect(...).matcher(...)  /  expect.soft(...).matcher(...)
   if (root.name === 'expect') {
@@ -611,22 +770,33 @@ function stepFor(expr) {
   }
 
   // page.something(...).method(...)
-  const last = links[links.length - 1];
   return { kind: 'act', text: actionText(last.name, describeLocator(links.slice(0, -1)), last.args) };
 }
 
-function stepsOf(stmts) {
+// Inside a loop or an if, lines that are only code (no step) are left out,
+// and a loop or an if with no steps in it is left out too.
+function stepsOf(stmts, inside = false) {
   const steps = [];
   for (const s of stmts) {
     if (s.type === 'ExpressionStatement') steps.push(stepFor(s.expression));
     else if (s.type === 'VariableDeclaration') {
       const init = s.declarations[0] && s.declarations[0].init;
       if (init && init.type === 'AwaitExpression') steps.push(stepFor(init));
-    } else {
+    } else if (s.type === 'Loop') {
+      const inner = stepsOf(s.body, true);
+      if (inner.length) steps.push({ kind: 'loop', text: loopText(s.keyword, s.header), again: againText(s.keyword, s.header), steps: inner });
+    } else if (s.type === 'If') {
+      const yes = stepsOf(s.consequent, true);
+      const no = stepsOf(s.alternate, true);
+      const cond = `If ${plainCode(s.test)}`;
+      const notCond = `If ${plainCode(negateCode(s.test))}`;
+      if (yes.length) steps.push({ kind: 'if', text: cond, otherText: notCond, steps: yes, otherwise: no });
+      else if (no.length) steps.push({ kind: 'if', text: notCond, steps: no, otherwise: [] });
+    } else if (!inside) {
       steps.push({ kind: 'act', text: short(SRC.slice(s.start, s.end)) });
     }
   }
-  return steps;
+  return steps.filter(Boolean);
 }
 
 // ---------- finding describe blocks and tests ----------
@@ -636,6 +806,18 @@ const TEST_EXTRAS = ['only', 'skip', 'fixme', 'fail', 'slow'];
 function collect(stmts) {
   const items = [];
   for (const s of stmts) {
+    // tests made in a loop or an if: the loop or the if is noted after the title
+    if (s.type === 'Loop') {
+      const note = `(↻ ${lower(loopText(s.keyword, s.header))})`;
+      items.push(...collect(s.body).map((c) => ({ ...c, title: `${c.title} ${note}` })));
+      continue;
+    }
+    if (s.type === 'If') {
+      const cond = plainCode(s.test);
+      items.push(...collect(s.consequent).map((c) => ({ ...c, title: `${c.title} (if ${cond})` })));
+      items.push(...collect(s.alternate).map((c) => ({ ...c, title: `${c.title} (unless ${cond})` })));
+      continue;
+    }
     if (s.type !== 'ExpressionStatement' || s.expression.type !== 'CallExpression') continue;
     const call = s.expression;
     const p = memberPath(call.callee);
@@ -656,58 +838,98 @@ function collect(stmts) {
 
 // ---------- writing the Mermaid text ----------
 
-// Each describe block becomes a heading, with one diagram of its tests under it.
+// Each describe block becomes a heading, and each test a heading with its own diagram.
 // Long tests wrap onto a new row after this many shapes (Start and Pass included).
 const STEPS_PER_ROW = 6;
 
-function renderTest(t, out, styles, n) {
-  const id = `T${n}`;
-  const shapes = [`${id}_s((Start))`];
-  t.steps.forEach((st, i) => {
-    const text = esc(st.text);
-    shapes.push(st.kind === 'chk' ? `${id}_${i}(["${text}"]):::chk` : `${id}_${i}["${text}"]:::act`);
-  });
-  shapes.push(`${id}_e((Pass))`);
+// One shape for each step. `lines` draw it; arrows come in at `in` and leave from `out`.
+// A loop or an if becomes a dashed box (a subgraph) holding its own steps.
+function leaf(id, decl) { return { in: id, out: id, lines: [decl] }; }
 
-  out.push(`subgraph ${id}["${esc(t.title)}"]`);
-  if (shapes.length <= STEPS_PER_ROW) {
-    out.push('direction LR', shapes.join(' --> '));
-  } else {
-    // Each row holds STEPS_PER_ROW shapes (Start and Pass count as shapes).
-    // A row that continues below ends with an elbow arrow.
-    out.push('direction TB');
-    const rowIds = [];
-    for (let i = 0, r = 0; i < shapes.length; i += STEPS_PER_ROW, r++) {
-      const row = shapes.slice(i, i + STEPS_PER_ROW);
-      if (i + STEPS_PER_ROW < shapes.length) row.push(`${id}_turn${r}(("↴")):::turn`);
-      const rid = `${id}_r${r}`;
-      out.push(`subgraph ${rid}[" "]`, 'direction LR', row.join(' --> '), 'end');
-      styles.push(`style ${rid} fill:none,stroke:none`);
-      rowIds.push(rid);
-    }
-    out.push(rowIds.join(' ~~~ '));
+function shapeFor(st, sid, styles) {
+  const text = esc(st.text);
+  if (st.kind === 'chk') return leaf(sid, `${sid}(["${text}"]):::chk`);
+  if (st.kind === 'act') return leaf(sid, `${sid}["${text}"]:::act`);
+  if (st.kind === 'loop') {
+    // Arrows go straight to the first and from the last step inside, so the steps stay in order,
+    // and one more arrow goes from the last step back to the first (or round to itself).
+    const inner = shapesOf(st.steps, sid, styles);
+    const first = inner[0], last = inner[inner.length - 1];
+    styles.push(`style ${sid} ${STYLE.loop}`);
+    return {
+      in: first.in, out: last.out,
+      lines: [`subgraph ${sid}["↻ ${esc(short(st.text, 70))}"]`, ...chainLines(sid, inner, styles),
+        `${last.out} -->|"${esc(st.again)}"| ${first.in}`, 'end'],
+    };
   }
-  out.push('end');
-  styles.push(`style ${id} ${STYLE.test}`);
-  return id;
+  const lines = [];
+  if (!st.otherwise.length) {
+    lines.push(`subgraph ${sid}["${esc(short(st.text, 70))}"]`, ...chainLines(sid, shapesOf(st.steps, sid, styles), styles), 'end');
+    styles.push(`style ${sid} ${STYLE.branch}`);
+  } else {
+    // If ... else ...: one lane for each way, each labelled with its condition
+    lines.push(`subgraph ${sid}[" "]`, 'direction TB');
+    for (const [lane, label, steps] of [['y', st.text, st.steps], ['n', st.otherText, st.otherwise]]) {
+      const lid = `${sid}_${lane}`;
+      lines.push(`subgraph ${lid}["${esc(short(label, 70))}"]`, ...chainLines(lid, shapesOf(steps, lid, styles), styles), 'end');
+      styles.push(`style ${lid} ${STYLE.branch}`);
+    }
+    lines.push(`${sid}_y ~~~ ${sid}_n`, 'end');
+    styles.push(`style ${sid} fill:none,stroke:none`);
+  }
+  return { in: sid, out: sid, lines };
 }
 
-function renderDiagram(tests) {
-  const out = ['```mermaid', 'flowchart TB', `classDef act ${STYLE.action}`, `classDef chk ${STYLE.check}`,
+function shapesOf(steps, id, styles) {
+  return steps.map((st, i) => shapeFor(st, `${id}_${i}`, styles));
+}
+
+// Lines that draw shapes joined by arrows, wrapping onto new rows when there are many.
+function chainLines(id, shapes, styles) {
+  const join = (row) => [...row.flatMap((s) => s.lines),
+    ...row.slice(1).map((s, i) => `${row[i].out} --> ${s.in}`)];
+  if (shapes.length <= STEPS_PER_ROW) return ['direction LR', ...join(shapes)];
+  // Each row holds STEPS_PER_ROW shapes. A row that continues below ends with an elbow arrow.
+  const lines = ['direction TB'];
+  const rowIds = [];
+  for (let i = 0, r = 0; i < shapes.length; i += STEPS_PER_ROW, r++) {
+    const row = shapes.slice(i, i + STEPS_PER_ROW);
+    if (i + STEPS_PER_ROW < shapes.length) row.push(leaf(`${id}_turn${r}`, `${id}_turn${r}(("↴")):::turn`));
+    const rid = `${id}_r${r}`;
+    lines.push(`subgraph ${rid}[" "]`, 'direction LR', ...join(row), 'end');
+    styles.push(`style ${rid} fill:none,stroke:none`);
+    rowIds.push(rid);
+  }
+  lines.push(rowIds.join(' ~~~ '));
+  return lines;
+}
+
+// One diagram for one test. The test's name is the heading above it.
+function renderDiagram(t) {
+  const out = ['```mermaid', '%%{init: {"theme": "default"}}%%', 'flowchart TB',
+    `classDef act ${STYLE.action}`, `classDef chk ${STYLE.check}`, `classDef ends ${STYLE.ends}`,
     `classDef turn ${STYLE.turn}`];
   const styles = [];
-  const ids = tests.map((t, i) => renderTest(t, out, styles, i + 1));
-  if (ids.length > 1) out.push(ids.join(' ~~~ '));
-  out.push(...styles, '```');
+  const id = 'T';
+  // Start and Pass count as shapes
+  const shapes = [leaf(`${id}_s`, `${id}_s((Start)):::ends`), ...shapesOf(t.steps, id, styles),
+    leaf(`${id}_e`, `${id}_e((Pass)):::ends`)];
+  out.push(`subgraph ${id}[" "]`, ...chainLines(id, shapes, styles), 'end');
+  styles.push(`style ${id} ${STYLE.test}`);
+  out.push(...styles, `linkStyle default ${STYLE.arrow}`, '```');
   return out.join('\n');
 }
 
-function renderGroup(g, level, out, toc) {
-  toc.push({ level, title: g.title });
-  out.push(`${'#'.repeat(Math.min(level, 6))} ${g.title}`, '');
-  const tests = g.children.filter((c) => c.kind === 'test');
-  if (tests.length) out.push(renderDiagram(tests), '');
-  for (const c of g.children) if (c.kind === 'group') renderGroup(c, level + 1, out, toc);
+function heading(level, title, out, toc) {
+  toc.push({ level, title });
+  out.push(`${'#'.repeat(Math.min(level, 6))} ${title}`, '');
+}
+
+// A describe block is a heading; each test under it is a smaller heading with its diagram.
+function renderItem(item, level, out, toc) {
+  heading(level, item.title, out, toc);
+  if (item.kind === 'test') out.push(renderDiagram(item), '');
+  else for (const c of item.children) renderItem(c, level + 1, out, toc);
 }
 
 // Makes heading links the way GitHub and VS Code do: lower case, punctuation removed,
@@ -736,21 +958,17 @@ function main() {
   const files = findFiles(folder);
   if (!files.length) { console.error(`No test files found in ${folder}`); process.exit(1); }
 
-  const groups = [];
+  const items = [];
   for (const file of files) {
-    let items;
-    try { items = collect(parseFile(file).program.body); }
+    try { items.push(...collect(parseFile(file).program.body)); }
     catch (e) { console.error(`Skipped ${file}: ${e.message}`); continue; }
-    const loose = items.filter((i) => i.kind === 'test');
-    groups.push(...items.filter((i) => i.kind === 'group'));
-    if (loose.length) groups.push({ kind: 'group', title: path.relative(folder, file), children: loose });
   }
 
   const out = [];
   const toc = [];
-  for (const g of groups) renderGroup(g, 2, out, toc);
+  for (const item of items) renderItem(item, 2, out, toc);
   fs.writeFileSync(outFile, [...renderContents(toc), ...out].join('\n'));
-  console.log(`Wrote ${outFile} from ${files.length} file(s), ${groups.length} group(s).`);
+  console.log(`Wrote ${outFile} from ${files.length} file(s), ${out.filter((l) => l.startsWith('```mermaid')).length} diagram(s).`);
 }
 
 main();
